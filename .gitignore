@@ -1,0 +1,17 @@
+# Тайни: API ключ и парола — НИКОГА в git
+.streamlit/secrets.toml
+.env
+
+# Виртуална среда и временни файлове на Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Истински документи на клиенти и резултати (лични и фирмени данни)
+faktura/
+*.xlsx
+.invoice_cache.json
+
+# macOS
+.DS_Store
