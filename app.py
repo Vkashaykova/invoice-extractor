@@ -85,12 +85,13 @@ def process_uploads(uploaded_files) -> None:
     # "Обработи" втори път със същите файлове, не плащаме пак. Умишлено НЕ е споделен между
     # потребители: документите съдържат чужди данни.
     doc_cache = st.session_state.setdefault("doc_cache", {})
-    slots = [None] * len(uploaded_files)
-    reused = 0
+    all_results = st.session_state.setdefault("all_results", [])  # натрупаното за Excel-а
+    new_results = []   # успешните от ТАЗИ партида
+    errors = []        # (име на файла, причина)
     pending = []  # (позиция, път, име, ключ в кеша)
     # Един и същ файл, качен два пъти в ЕДНО качване, се праща към API-то само веднъж.
     seen_in_batch = {}  # ключ → позицията (i) на ПЪРВИЯ файл с това съдържание
-    duplicates = []     # (позиция на копието, позиция на оригинала, име на копието)
+    already_in_list = []   # имената на пропуснатите като вече обработени
 
     progress = st.progress(0.0)
     status = st.empty()
@@ -101,19 +102,17 @@ def process_uploads(uploaded_files) -> None:
             raw = f.getvalue()
 
             if len(raw) > MAX_FILE_BYTES:
-                slots[i] = empty_result(name, f"Файлът е по-голям от {MAX_FILE_MB} MB и не е обработен.")
+                errors.append((name, f"Файлът е по-голям от {MAX_FILE_MB} MB."))
                 continue
 
             key = f"{hashlib.sha256(raw).hexdigest()}:{PROMPT_VERSION}"
             if key in seen_in_batch:
-                duplicates.append((i, seen_in_batch[key], name))
+                already_in_list.append(name)
                 continue
             seen_in_batch[key] = i
 
             if key in doc_cache:
-                slots[i] = dict(doc_cache[key])
-                slots[i]["source_file"] = name
-                reused += 1
+                already_in_list.append(name)
                 continue
 
             # Префиксът с номера пази файловете с еднакво име да не се презаписват;
@@ -132,31 +131,33 @@ def process_uploads(uploaded_files) -> None:
             client = make_client(st.secrets["ANTHROPIC_API_KEY"])
             outputs = extract_many(client, [p for _, p, _, _ in pending],
                                    display_names=[n for _, _, n, _ in pending], on_done=on_done)
-            for (i, _path, _name, key), (data, _usage, err) in zip(pending, outputs):
-                slots[i] = data
+            for (i, _path, name, key), (data, _usage, err) in zip(pending, outputs):
                 if err is None:  # грешките не се кешират — да може да се опита пак
                     doc_cache[key] = data
+                    new_results.append(data)
+                else:
+                    errors.append((name,str(err)))
 
-        # Копията получават резултата на оригинала (вече обработен), но със своето име.
-        for copy_i, orig_i, copy_name in duplicates:
-            slots[copy_i] = dict(slots[orig_i])
-            slots[copy_i]["source_file"] = copy_name
-            reused += 1
+        all_results.extend(new_results)
         progress.progress(1.0)
 
         output_name = f"фактури_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
         output_path = os.path.join(tmpdir, output_name)
-        write_excel(slots, output_path)
+        write_excel(all_results, output_path)
         with open(output_path, "rb") as fh:
             excel_bytes = fh.read()
 
     status.empty()
     progress.empty()
 
-    st.session_state["results"] = slots
+    st.session_state["results"] = all_results
     st.session_state["excel_bytes"] = excel_bytes
     st.session_state["output_name"] = output_name
-    st.session_state["reused"] = reused
+    st.session_state["last_batch"] = {
+        "added": len(new_results),
+        "already": already_in_list,
+        "errors": errors,
+    }
 
 
 st.title("📄 Автоматично разпознаване на фактури")
@@ -166,11 +167,13 @@ st.write(
 )
 st.caption(f"До {MAX_FILES} документа наведнъж, до {MAX_FILE_MB} MB всеки. "
            "Снимайте документа изправен и на светло — така резултатът е най-точен.")
-
+if "uploader_key" not in st.session_state:
+    st.session_state["uploader_key"] = 0
 uploaded_files = st.file_uploader(
     "Качете документи",
     type=["pdf", "jpg", "jpeg", "png", "webp", "heic", "heif"],
     accept_multiple_files=True,
+    key=f"uploader_{st.session_state['uploader_key']}",
 )
 
 if uploaded_files:
@@ -181,26 +184,56 @@ if uploaded_files:
         st.write(f"Избрани файлове: {len(uploaded_files)}")
         if st.button(f"Обработи {len(uploaded_files)} документа"):
             process_uploads(uploaded_files)
+            st.session_state["uploader_key"] += 1
+            st.rerun()
 
-# Резултатите се показват от session_state, а не вътре в блока на бутона —
-# затова остават на екрана и след натискане на "Свали Excel".
 if "results" in st.session_state:
     results = st.session_state["results"]
-    total = len(results)
-    low_or_medium = sum(1 for r in results if r.get("confidence") in ("low", "medium"))
-    reused = st.session_state.get("reused", 0)
+    batch = st.session_state.get("last_batch", {"added": 0, "already": [], "errors": []})
+    to_review = [r.get("source_file", "") for r in results
+                 if r.get("confidence") in ("low", "medium")]
 
-    msg = f"Обработени документи: {total} | за ръчен преглед: {low_or_medium}"
-    if reused:
-        msg += f" | {reused} от тях без нова заявка (вече обработени в тази сесия)"
-    st.success(msg)
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Общо в Excel", len(results))
+    c2.metric("Добавени сега", batch["added"])
+    c3.metric("Дубликати", len(batch["already"]))
+    c4.metric("Неуспешни", len(batch["errors"]))
+    c5.metric("За преглед", len(to_review))
 
-    st.download_button(
+    if batch["errors"]:
+        st.error("**Неуспешни** (проверете файла или опитайте отново):\n\n"
+                 + "\n".join(f"- {n}: {why}" for n, why in batch["errors"]))
+    if batch["already"]:
+        st.info("**Пропуснати като дубликати** (същото съдържание вече е в Excel-а): "
+                + ", ".join(batch["already"]))
+    if to_review:
+        st.warning("**За ръчен преглед** (жълти в Excel): " + ", ".join(to_review))
+
+
+    dl, rs, _ = st.columns([1, 1, 2])
+    dl.download_button(
         label="⬇️ Свали Excel файла",
         data=st.session_state["excel_bytes"],
         file_name=st.session_state["output_name"],
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+    if rs.button("Започни отначало"):
+        st.session_state["confirm_reset"] = True
+
+    if st.session_state.get("confirm_reset"):
+        st.warning("Списъкът и Excel файлът ще бъдат изчистени. "
+                   "Ако ви трябва, първо свалете Excel файла.")
+        yes, no, _ = st.columns([1, 1, 4])
+        if yes.button("Да, изчисти", type="primary"):
+            for k in ("all_results", "results", "doc_cache", "excel_bytes",
+                      "output_name", "last_batch", "confirm_reset"):
+                st.session_state.pop(k, None)
+            st.session_state["uploader_key"] += 1
+            st.rerun()
+        if no.button("Отказ"):
+            st.session_state["confirm_reset"] = False
+            st.rerun()
+
 
     st.dataframe(
         [
