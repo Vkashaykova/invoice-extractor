@@ -48,6 +48,10 @@ MAX_WORKERS = 4
 # самото API, така че изпращането им в пълен размер само бави качването, без да подобрява четенето.
 MAX_IMAGE_SIDE = 1568
 
+# Лимит на API-то за една снимка. Проверяваме base64 текста (той е ~33% по-голям от
+# самия JPEG), за да сме от безопасната страна.
+MAX_API_IMAGE_BYTES = 5 * 1024 * 1024
+
 # Цени на claude-haiku-4-5 (към момента на писане) — за да смятаме реален разход на партида.
 # Ако моделът се смени, тези числа трябва да се обновят от console.anthropic.com/settings/cost.
 PRICE_PER_MTOK_INPUT = 1.0   # $ на 1 000 000 входни токена
@@ -174,6 +178,11 @@ def encode_file(path: str) -> tuple[str, str]:
             buffer = io.BytesIO()
             img.save(buffer, format="JPEG", quality=92)
             data = base64.standard_b64encode(buffer.getvalue()).decode("utf-8")
+            if len(data) > MAX_API_IMAGE_BYTES:
+                raise ValueError(
+                    f"Снимката '{os.path.basename(path)}' остава твърде голяма и след смаляване. "
+                    "Опитайте с друга снимка или я запазете като JPEG."
+                )
             return data, "image/jpeg"
     except UnidentifiedImageError:
         raise ValueError(

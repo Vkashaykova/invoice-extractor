@@ -34,8 +34,12 @@ from invoice_extractor import (
 
 # Предпазни лимити — паролата е обща, а всеки документ струва пари от твоята сметка.
 MAX_FILES = 20      # максимален брой документи на едно обработване
-MAX_FILE_MB = 10    # максимален размер на един файл
-MAX_FILE_BYTES = MAX_FILE_MB * 1024 * 1024
+# Таван на ОРИГИНАЛНИЯ файл — пази паметта на сървъра, преди изобщо да го отворим.
+# Снимките имат по-висок таван, защото после ги смаляваме; PDF-ът се праща както е.
+MAX_IMAGE_MB = 25
+MAX_PDF_MB = 10
+MAX_IMAGE_BYTES = MAX_IMAGE_MB * 1024 * 1024
+MAX_PDF_BYTES = MAX_PDF_MB * 1024 * 1024
 
 st.set_page_config(page_title="Разпознаване на фактури", page_icon="📄")
 
@@ -101,8 +105,12 @@ def process_uploads(uploaded_files) -> None:
             name = os.path.basename(f.name)
             raw = f.getvalue()
 
-            if len(raw) > MAX_FILE_BYTES:
-                errors.append((name, f"Файлът е по-голям от {MAX_FILE_MB} MB."))
+            if name.lower().endswith(".pdf"):
+                limit_bytes, limit_mb = MAX_PDF_BYTES, MAX_PDF_MB
+            else:
+                limit_bytes, limit_mb = MAX_IMAGE_BYTES, MAX_IMAGE_MB
+            if len(raw) > limit_bytes:
+                errors.append((name, f"Файлът е по-голям от {limit_mb} MB."))
                 continue
 
             key = f"{hashlib.sha256(raw).hexdigest()}:{PROMPT_VERSION}"
@@ -165,7 +173,7 @@ st.write(
     "Качете снимки или PDF файлове на фактури/фискални бонове — системата ще извлече "
     "автоматично данните и ще подготви Excel файл с разбивка по документи и по артикули (SAF-T)."
 )
-st.caption(f"До {MAX_FILES} документа наведнъж, до {MAX_FILE_MB} MB всеки. "
+st.caption(f"До {MAX_FILES} документа наведнъж: снимки до {MAX_IMAGE_MB} MB, PDF до {MAX_PDF_MB} MB. "
            "Снимайте документа изправен и на светло — така резултатът е най-точен.")
 if "uploader_key" not in st.session_state:
     st.session_state["uploader_key"] = 0
